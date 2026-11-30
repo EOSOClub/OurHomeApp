@@ -52,12 +52,20 @@ object HouseholdReminderAlerts {
         val plan = planReminderAlert(list.items, alerted, complete = !list.hasMore)
         Log.i(TAG, "${plan.showing.size} unread reminder(s), ${plan.alert.size} new" +
             if (alerted == null) " (first run: remembered, not alerted)" else "")
+        val showing = isShowing(context)
         when {
-            plan.showing.isEmpty() -> NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+            plan.showing.isEmpty() -> {
+                NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+                ShadeMemory.forget(context, NOTIFICATION_ID)
+            }
             plan.alert.isNotEmpty() -> show(context, plan.showing, plan.alert, silent = false)
             // Nothing new: keep a visible notification current, but don't
-            // bring back one the user swiped away.
-            isShowing(context) -> show(context, plan.showing, plan.alert, silent = true)
+            // bring back one the user swiped away or tapped.
+            showing -> show(context, plan.showing, plan.alert, silent = true)
+            // Gone though they never put it away: Android dropped it (a
+            // reboot, an app update). Back without a sound.
+            ShadeMemory.wasDropped(context, NOTIFICATION_ID, showing) ->
+                show(context, plan.showing, plan.alert, silent = true)
         }
         prefs.edit { putStringSet(KEY_ALERTED, plan.remember) }
     }
@@ -65,6 +73,7 @@ object HouseholdReminderAlerts {
     fun clear(context: Context) {
         NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { remove(KEY_ALERTED) }
+        ShadeMemory.forget(context, NOTIFICATION_ID)
     }
 
     private fun isShowing(context: Context): Boolean =
@@ -114,6 +123,7 @@ object HouseholdReminderAlerts {
         val intent = Intent(context, MainActivity::class.java)
             .putExtra(RequestReminders.EXTRA_OPEN_TAB, tab)
             .putExtra(RequestReminders.EXTRA_TAP_ID, RequestReminders.nextTapId())
+            .putExtra(ShadeMemory.EXTRA_ALERT_ID, NOTIFICATION_ID)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         // Tapping opens what they're about, so they count as read everywhere,
         // as when opened from the bell. A mix opens the bell itself, where
@@ -135,6 +145,7 @@ object HouseholdReminderAlerts {
             .setNumber(showing.size)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setContentIntent(open)
+            .setDeleteIntent(ShadeMemory.dismissIntent(context, NOTIFICATION_ID))
             .setAutoCancel(true)
             .setSilent(silent)
             // Item names and bills stay off the lock screen.
@@ -142,6 +153,7 @@ object HouseholdReminderAlerts {
             .build()
         try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+            ShadeMemory.posted(context, NOTIFICATION_ID)
         } catch (e: SecurityException) {
             Log.w(TAG, "notification permission revoked", e)
         }

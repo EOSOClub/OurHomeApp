@@ -48,16 +48,19 @@ import java.util.concurrent.atomic.AtomicLong
  * [HouseholdReminderAlerts].
  *
  * A WorkManager job polls the server every [INTERVAL_HOURS] while the user is
- * signed in. Each hourly run re-posts the notification (and alerts again) for
- * as long as something still awaits the user's acceptance, and clears it once
- * nothing does. Android may defer runs in battery saver / Doze, so timing is
+ * signed in, and clears the notification once nothing awaits the user's
+ * acceptance. Android may defer runs in battery saver / Doze, so timing is
  * approximate.
  *
  * With instant alerts set up ([Push]), the server also wakes the phone when
- * something changes and [checkNow] runs the same check at once. A push run
- * alerts only for requests it hasn't alerted about yet, so a push about
- * something else doesn't re-ring for requests already shown; the hourly run
- * stays the repeating reminder.
+ * something changes and [checkNow] runs the same check at once.
+ *
+ * Either way a request alerts once: a run alerts only when a request is
+ * waiting that the last notification didn't list. With nothing new it keeps a
+ * notification that's still showing current, silently, and never brings back
+ * one the user swiped away. (Until 2026-11-30 the hourly run re-posted and
+ * alerted again every hour while anything was waiting; the owner asked for
+ * that to stop.)
  */
 object RequestReminders {
     const val INTERVAL_HOURS = 1L
@@ -122,9 +125,9 @@ object RequestReminders {
 
     /**
      * Notifications were just allowed. The first check runs at sign-in, often
-     * while Android is still asking, so it couldn't post and yet counted what
-     * was waiting as shown. This runs it again like the hourly check (which
-     * posts what's waiting even if it was counted), instead of an hour later.
+     * while Android is still asking, so it couldn't post. A check that can't
+     * post counts nothing as shown ([update]), so this one posts what's
+     * waiting now, instead of an hour later.
      */
     fun notificationsAllowed(context: Context) {
         val request = OneTimeWorkRequestBuilder<Worker>()
@@ -165,7 +168,8 @@ object RequestReminders {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun show(context: Context, waiting: List<HouseholdRequest>) {
+    /** [silent]: an update of a notification already showing, with no sound or pop-up. */
+    fun show(context: Context, waiting: List<HouseholdRequest>, silent: Boolean = false) {
         if (!canNotify(context)) return
         ensureChannel(context)
         val title = if (waiting.size == 1) "A request is waiting for you" else "${waiting.size} requests are waiting for you"
@@ -173,6 +177,7 @@ object RequestReminders {
         val open = Intent(context, MainActivity::class.java)
             .putExtra(EXTRA_OPEN_TAB, TAB_REQUESTS)
             .putExtra(EXTRA_TAP_ID, nextTapId())
+            .putExtra(ShadeMemory.EXTRA_ALERT_ID, NOTIFICATION_ID)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         // Its own request code: 0 is shared by Stay connected and the push test,
         // whose tab-less intents would otherwise replace this one's extras
@@ -190,41 +195,63 @@ object RequestReminders {
             .setNumber(waiting.size)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setContentIntent(pending)
+            .setDeleteIntent(ShadeMemory.dismissIntent(context, NOTIFICATION_ID))
             .setAutoCancel(true)
+            .setSilent(silent)
             // Lock screen shows only the count, not who asked for what.
             .lockScreenSafe(context, CHANNEL_ID, title)
             .build()
         try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+            ShadeMemory.posted(context, NOTIFICATION_ID)
         } catch (e: SecurityException) {
             Log.w(TAG, "notification permission revoked", e)
         }
     }
 
     /**
-     * Posts or clears the reminder for what's waiting now. [onlyIfNew] (push
-     * runs) skips the post when every waiting request was already in the last
-     * one, so the user isn't re-alerted; the hourly run passes false.
+     * Posts or clears the reminder for what's waiting now. It alerts only
+     * when a request is waiting that the last one didn't list
+     * ([requestsToAlert]); otherwise a notification still showing is brought
+     * up to date silently, one Android dropped (a reboot, an app update) is
+     * put back silently, and one the user swiped away or tapped stays away.
      */
-    private fun update(context: Context, waiting: List<HouseholdRequest>, onlyIfNew: Boolean) {
+    private fun update(context: Context, waiting: List<HouseholdRequest>) {
         if (waiting.isEmpty()) {
             clear(context)
             return
         }
+        // Not allowed to post (yet): nothing counts as shown, so the check
+        // right after Allow is tapped posts it ([notificationsAllowed]).
+        if (!canNotify(context)) return
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val shown = prefs.getStringSet(KEY_SHOWN, emptySet())!!
         val ids = waiting.map { it.id }.toSet()
-        if (onlyIfNew && shown.containsAll(ids)) {
-            Log.i(TAG, "nothing new since the last reminder; staying quiet")
-            return
+        val showing = isShowing(context)
+        when {
+            requestsToAlert(ids, shown) -> show(context, waiting)
+            showing -> show(context, waiting, silent = true)
+            ShadeMemory.wasDropped(context, NOTIFICATION_ID, showing) -> {
+                Log.i(TAG, "the reminder was dropped by Android, not put away; putting it back silently")
+                show(context, waiting, silent = true)
+            }
+            else -> Log.i(TAG, "nothing new since the last reminder; staying quiet")
         }
-        show(context, waiting)
+        // What's waiting now, also on a quiet run: a request that left the
+        // list and waits for them again later is news again.
         prefs.edit { putStringSet(KEY_SHOWN, ids) }
     }
+
+    /** Whether [waiting] holds a request the last notification ([shown]) didn't list. */
+    internal fun requestsToAlert(waiting: Set<String>, shown: Set<String>): Boolean = !shown.containsAll(waiting)
+
+    private fun isShowing(context: Context): Boolean =
+        context.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == NOTIFICATION_ID }
 
     fun clear(context: Context) {
         NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { remove(KEY_SHOWN) }
+        ShadeMemory.forget(context, NOTIFICATION_ID)
     }
 
     class Worker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -258,7 +285,7 @@ object RequestReminders {
                 }
                 val waiting = awaitingAcceptanceBy(requests, user.id, modules)
                 Log.i(TAG, "${waiting.size} request(s) awaiting acceptance (${if (fromPush) "push" else "hourly"})")
-                update(applicationContext, waiting, onlyIfNew = fromPush)
+                update(applicationContext, waiting)
                 DeadlineReminders.check(applicationContext, requests, user.id)
                 // Same poll, so bug reports share the cadence; a failure here
                 // must not undo the request check above.

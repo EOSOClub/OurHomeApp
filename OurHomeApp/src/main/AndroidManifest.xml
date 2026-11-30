@@ -172,6 +172,13 @@
             android:name=".notifications.QuickScanReceiver"
             android:exported="false" />
 
+        <!-- Told when the user swipes a request or reminder alert away, so a
+             later check can tell that from Android dropping it (a reboot, an
+             app update). Not exported. -->
+        <receiver
+            android:name=".notifications.ShadeDismissReceiver"
+            android:exported="false" />
+
         <!-- Geofence events from Play services, through our own mutable
              PendingIntent. Not exported. -->
         <receiver

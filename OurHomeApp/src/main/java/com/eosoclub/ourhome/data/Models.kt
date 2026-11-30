@@ -539,6 +539,9 @@ data class Notification(
     val subjectType: String? = null,
     val subjectId: String? = null,
     val read: Boolean = false,
+    // It came back within a day of alerting (web alertRingService): listed, but
+    // the phone doesn't alert for it again. False from a server before it.
+    val quiet: Boolean = false,
     val createdAt: String,
 )
 

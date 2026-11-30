@@ -24,6 +24,25 @@ class HouseholdRemindersTest {
     }
 
     @Test
+    fun aQuietOneIsListedButNotAlertedUntilTheServerDropsTheMark() {
+        // It came back within a day of alerting (the server marks it quiet).
+        val back = n("back").copy(quiet = true)
+        val plan = planReminderAlert(listOf(n("old"), back, n("new", "bill_due")), alerted = setOf("old"))
+        assertEquals(listOf("new"), plan.alert.map { it.id })
+        assertEquals(listOf("new", "old", "back"), plan.showing.map { it.id })
+        // Not remembered as alerted: it hasn't been.
+        assertEquals(setOf("old", "new"), plan.remember)
+
+        val alone = planReminderAlert(listOf(back), alerted = emptySet())
+        assertTrue(alone.alert.isEmpty())
+        assertEquals(listOf("back"), alone.showing.map { it.id })
+
+        // Still there a day on: the same row, no longer quiet, alerts now.
+        val later = planReminderAlert(listOf(n("old"), n("back")), alerted = plan.remember)
+        assertEquals(listOf("back"), later.alert.map { it.id })
+    }
+
+    @Test
     fun ignoresOtherTypesAndReadRows() {
         val plan = planReminderAlert(
             listOf(n("bug", "bug_report"), n("sys", "system"), n("r", "reminder", read = true)),

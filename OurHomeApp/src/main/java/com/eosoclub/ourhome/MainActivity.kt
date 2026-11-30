@@ -41,6 +41,7 @@ import com.eosoclub.ourhome.nfc.TagRef
 import com.eosoclub.ourhome.location.Geofences
 import com.eosoclub.ourhome.notifications.Push
 import com.eosoclub.ourhome.notifications.RequestReminders
+import com.eosoclub.ourhome.notifications.ShadeMemory
 import com.eosoclub.ourhome.notifications.StayConnected
 import com.eosoclub.ourhome.ui.ChoosePasswordScreen
 import com.eosoclub.ourhome.ui.ClearUserScope
@@ -86,7 +87,11 @@ class MainActivity : ComponentActivity() {
             launchedFromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0,
             lastHandledTapId = savedInstanceState?.takeIf { it.containsKey(KEY_HANDLED_TAP_ID) }?.getLong(KEY_HANDLED_TAP_ID),
         )
-        decision.open?.let { openTab.value = it }
+        decision.open?.let {
+            openTab.value = it
+            // A real tap on a request or reminder alert: the user put it away.
+            ShadeMemory.tapped(this, intent)
+        }
         handledTapId = decision.handledTapId
         if (savedInstanceState == null) {
             emitScanFrom(intent)
@@ -127,6 +132,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.getStringExtra(RequestReminders.EXTRA_OPEN_TAB)?.let { openTab.value = it }
+        ShadeMemory.tapped(this, intent)
         emitScanFrom(intent)
         prefillFrom(intent, (application as OurHomeApp).session)
         markReadFrom(intent, (application as OurHomeApp).session)

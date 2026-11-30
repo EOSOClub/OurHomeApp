@@ -62,7 +62,10 @@ data class ReminderAlertPlan(
 /**
  * Alerts once per notification id. The server deletes a reminder when its
  * condition clears and creates a new row (new id) if it comes back, so a
- * recurrence alerts again while a lingering one stays quiet.
+ * recurrence alerts again while a lingering one stays quiet. One that comes
+ * back within a day of alerting is marked [Notification.quiet] by the server:
+ * it's listed but neither alerted nor remembered, so if it's still there a
+ * day on and the server drops the mark, it alerts then.
  *
  * [alerted] is null on the first run after install/upgrade: everything already
  * unread is remembered without alerting, so the feature doesn't open with a
@@ -75,11 +78,11 @@ fun planReminderAlert(
     complete: Boolean = true,
 ): ReminderAlertPlan {
     val reminders = unread.filter { it.type in HOUSEHOLD_REMINDER_TYPES && !it.read }
-    val ids = reminders.map { it.id }.toSet()
+    val ids = reminders.filter { !it.quiet }.map { it.id }.toSet()
     if (alerted == null) return ReminderAlertPlan(reminders, emptyList(), ids)
-    val fresh = reminders.filter { it.id !in alerted }
+    val fresh = reminders.filter { it.id !in alerted && !it.quiet }
     val remember = if (complete) ids else alerted + ids
-    return ReminderAlertPlan(fresh + reminders.filter { it.id in alerted }, fresh, remember)
+    return ReminderAlertPlan(fresh + reminders.filter { it !in fresh }, fresh, remember)
 }
 
 /** Short prefix for a reminder line, e.g. "Overdue: Mow the lawn". */
