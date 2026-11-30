@@ -116,6 +116,14 @@ private val MEDIA_STATUS_LABELS = mapOf(
     "completed" to "Added",
     "declined" to "Declined",
 )
+// Group headers inside Movies, TV shows and Problems (web MEDIA_STATUS_SECTION_LABELS),
+// in the order shown. A problem's "completed" group reads "Fixed" instead.
+private val MEDIA_STATUS_SECTIONS = listOf(
+    "pending" to "Waiting for acceptance",
+    "accepted" to "Accepted",
+    "completed" to "Added",
+    "declined" to "Declined",
+)
 private val MAINTENANCE_SECTIONS = listOf(
     "pending" to "Waiting for acceptance",
     "accepted" to "In progress",
@@ -617,33 +625,42 @@ fun RequestsScreen(
                     }
                     categoryHeader("cat-media", mediaModule.label, media.size, "cat-media" !in folded) { fold("cat-media") }
                     if ("cat-media" in folded) return@LazyColumn
+                    // Each group splits into waiting, accepted, added (fixed, for a
+                    // problem) and declined; a status with nothing in it isn't shown.
+                    fun byStatus(group: String, list: List<HouseholdRequest>, problems: Boolean = false) =
+                        MEDIA_STATUS_SECTIONS.forEach { (status, label) ->
+                            // Anything with a status this app doesn't know is still waiting,
+                            // so no request can drop out of every group.
+                            val items = list.filter {
+                                (it.mediaStatus.takeIf { s -> s in MEDIA_STATUS_ORDER } ?: "pending") == status
+                            }
+                            if (items.isEmpty()) return@forEach
+                            val subKey = "sub-media-$group-$status"
+                            subsectionHeader(
+                                subKey,
+                                if (problems && status == "completed") "Fixed" else label,
+                                items.size,
+                                subKey !in folded,
+                            ) { fold(subKey) }
+                            if (subKey !in folded) mediaCards(items)
+                        }
                     // Problems with what the household already has, above the requests to add.
-                    val problems = media.filter { it.issue }.sortedBy { MEDIA_STATUS_ORDER.indexOf(it.mediaStatus) }
+                    val problems = media.filter { it.issue }
                     if (problems.isNotEmpty()) {
                         sectionHeader("sec-media-problems", "Problems", problems.size, "sec-media-problems" !in folded) {
                             fold("sec-media-problems")
                         }
-                        if ("sec-media-problems" !in folded) mediaCards(problems)
+                        if ("sec-media-problems" !in folded) byStatus("problems", problems, problems = true)
                     }
                     MEDIA_SECTIONS.forEach { (type, label) ->
-                        // Waiting first, then accepted, added, declined.
                         val items = media.filter { it.mediaType == type && !it.issue }
-                            .sortedBy { MEDIA_STATUS_ORDER.indexOf(it.mediaStatus) }
-                        // A kind the head stopped offering still shows while it has requests.
-                        if (items.isEmpty() && type !in mediaModule.mediaTypes) return@forEach
+                        // Nothing of this kind: no heading for it. (A kind the head
+                        // stopped offering still shows while it has requests.)
+                        if (items.isEmpty()) return@forEach
                         val secKey = "sec-media-$type"
                         sectionHeader(secKey, label, items.size, secKey !in folded) { fold(secKey) }
                         if (secKey in folded) return@forEach
-                        if (items.isEmpty()) {
-                            item(key = "empty-$type") {
-                                Text(
-                                    "No ${label.lowercase()} requested yet.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        mediaCards(items)
+                        byStatus(type, items)
                     }
                 }
             }
@@ -797,6 +814,35 @@ private fun LazyListScope.sectionHeader(key: String, label: String, count: Int, 
         ) {
             Text(
                 "${label.uppercase()} ($count)",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * A status inside a group of media (Waiting for acceptance, Accepted, Added,
+ * Declined), one step in from its Movies / TV shows / Problems header.
+ * Tapping it folds the status away.
+ */
+private fun LazyListScope.subsectionHeader(key: String, label: String, count: Int, open: Boolean, onToggle: () -> Unit) {
+    item(key = key) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClickLabel = if (open) "Hide $label" else "Show $label", onClick = onToggle)
+                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+        ) {
+            Text(
+                "$label ($count)",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
