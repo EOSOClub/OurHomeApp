@@ -780,7 +780,76 @@ data class RequestModule(
     val defaultAssigneeId: String? = null,
     /** Assign workflow: accepting needs a done-by date. */
     val requireDueDate: Boolean = true,
+    /**
+     * The head's pauses on this kind that apply today: media's per kind
+     * ("movie", "tv"), any other module's on itself. Empty when it's open, and
+     * from a server from before pauses.
+     */
+    val pauses: List<RequestPauseView> = emptyList(),
 )
+
+/**
+ * A pause on new requests of one kind (web lib/requestModules.ts). "warn":
+ * the message shows and the request still goes in. "closed": the message
+ * shows instead of the form and nothing is sent. Problem reports are never
+ * paused.
+ */
+@Serializable
+data class RequestPause(
+    /** "warn" | "closed". */
+    val mode: String,
+    val message: String,
+    /** The last day it applies ("YYYY-MM-DD", household zone); null = until the head lifts it. */
+    val until: String? = null,
+)
+
+/** A [RequestPause] that applies today, with what it's on: "movie", "tv", or the module's id. */
+@Serializable
+data class RequestPauseView(
+    val target: String,
+    val mode: String,
+    val message: String,
+    val until: String? = null,
+)
+
+/** The head's pauses, one per kind; null = open. */
+@Serializable
+data class RequestPauses(
+    val movie: RequestPause? = null,
+    val tv: RequestPause? = null,
+    val maintenance: RequestPause? = null,
+    val purchase: RequestPause? = null,
+    val permission: RequestPause? = null,
+) {
+    fun of(target: String): RequestPause? = when (target) {
+        "movie" -> movie
+        "tv" -> tv
+        "maintenance" -> maintenance
+        "purchase" -> purchase
+        "permission" -> permission
+        else -> null
+    }
+
+    fun with(target: String, pause: RequestPause?): RequestPauses = when (target) {
+        "movie" -> copy(movie = pause)
+        "tv" -> copy(tv = pause)
+        "maintenance" -> copy(maintenance = pause)
+        "purchase" -> copy(purchase = pause)
+        "permission" -> copy(permission = pause)
+        else -> this
+    }
+}
+
+/**
+ * What a request would be paused under (web pauseTarget): its kind of media
+ * for a new movie or show, its module otherwise. A media problem report is
+ * never paused (null).
+ */
+fun pauseTarget(category: String, mediaType: String?, issue: Boolean): String? = when {
+    category == "media" -> if (issue || mediaType !in listOf("movie", "tv")) null else mediaType
+    category in listOf("maintenance", "purchase", "permission") -> category
+    else -> null
+}
 
 /** An id and a name: a shopping list offered when approving a purchase. */
 @Serializable
@@ -792,7 +861,7 @@ data class NamedRef(val id: String, val name: String)
  * = everyone with Requests "Approve"; empty
  * [MaintenanceModuleSettings.assigneeIds] = anyone in the household. A server
  * from before Purchase and Permission doesn't send them (the defaults here,
- * off) and ignores them when saved.
+ * off) and ignores them when saved; the same goes for [pauses].
  */
 @Serializable
 data class RequestModuleSettings(
@@ -800,6 +869,7 @@ data class RequestModuleSettings(
     val maintenance: MaintenanceModuleSettings = MaintenanceModuleSettings(),
     val purchase: DecisionModuleSettings = DecisionModuleSettings(),
     val permission: DecisionModuleSettings = DecisionModuleSettings(askRoles = listOf("teen", "child")),
+    val pauses: RequestPauses = RequestPauses(),
 )
 
 @Serializable

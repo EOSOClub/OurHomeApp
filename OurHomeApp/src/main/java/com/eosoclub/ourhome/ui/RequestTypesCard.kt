@@ -26,6 +26,9 @@ import com.eosoclub.ourhome.data.DecisionModuleSettings
 import com.eosoclub.ourhome.data.Member
 import com.eosoclub.ourhome.data.REQUEST_ROLES
 import com.eosoclub.ourhome.data.RequestModuleSettings
+import com.eosoclub.ourhome.data.RequestPause
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 // Settings → Request types (head only), as on the website
 // (components/settings/request-types-card.tsx): which kinds of request the
@@ -33,6 +36,10 @@ import com.eosoclub.ourhome.data.RequestModuleSettings
 
 private const val LABEL_MAX = 40
 private const val NOTE_MAX = 300
+private const val PAUSE_MESSAGE_MAX = 300
+
+/** Everything that can be paused (web PAUSE_TARGETS). */
+private val PAUSE_TARGETS = listOf("movie", "tv", "maintenance", "purchase", "permission")
 
 private val ROLE_NAMES = mapOf(
     "head" to "Head of House",
@@ -83,8 +90,15 @@ private fun RequestTypesForm(
     var maintenanceChosen by remember { mutableStateOf(saved.maintenance.assigneeIds.isNotEmpty()) }
     var purchaseChosen by remember { mutableStateOf(saved.purchase.handlerIds.isNotEmpty()) }
     var permissionChosen by remember { mutableStateOf(saved.permission.handlerIds.isNotEmpty()) }
+    var pauses by remember { mutableStateOf(saved.pauses) }
     val missingDeciders = (purchase.enabled && purchaseChosen && purchase.handlerIds.isEmpty()) ||
         (permission.enabled && permissionChosen && permission.handlerIds.isEmpty())
+    // A pause on show without its message holds Save.
+    val mediaPauseMissing = media.enabled && media.mediaTypes.any { pauses.of(it).missingMessage() }
+    val maintenancePauseMissing = maintenance.enabled && pauses.maintenance.missingMessage()
+    val pauseMissing = mediaPauseMissing || maintenancePauseMissing ||
+        (purchase.enabled && pauses.purchase.missingMessage()) ||
+        (permission.enabled && pauses.permission.missingMessage())
 
     val handlerIds = if (mediaChosen) media.handlerIds else emptyList()
     val assigneeIds = if (maintenanceChosen) maintenance.assigneeIds else emptyList()
@@ -101,11 +115,11 @@ private fun RequestTypesForm(
 
     errors.message?.let { FieldError(it) }
 
-    val mediaProblem = missingHandlers || noMediaKinds
+    val mediaProblem = missingHandlers || noMediaKinds || mediaPauseMissing
     SectionCard(
         "Media",
         "Movies and TV shows to get. Whoever approves them marks each one added.",
-        badge = { StateBadge(media.enabled, mediaProblem) },
+        badge = { StateBadge(media.enabled, mediaProblem, media.mediaTypes.any { pauses.of(it).appliesToday() }) },
         foldable = true,
         openWhen = mediaProblem,
     ) {
@@ -129,6 +143,11 @@ private fun RequestTypesForm(
                 }
             }
             FieldError(if (noMediaKinds) "Pick at least one, or turn Media off." else null)
+            MEDIA_KINDS.filter { it.first in media.mediaTypes }.forEach { (kind, name) ->
+                PauseFields("New ${if (kind == "movie") name.lowercase() else name}", pauses.of(kind)) {
+                    pauses = pauses.with(kind, it)
+                }
+            }
             DropdownField(
                 "Who accepts and adds them",
                 listOf("switch" to "Everyone with Requests “Approve”", "chosen" to "Only the people I pick"),
@@ -146,11 +165,11 @@ private fun RequestTypesForm(
     }
 
     // The server's word on the default person counts too, so a failed save shows where.
-    val maintenanceProblem = missingAssignees || errors["maintenance.defaultAssigneeId"] != null
+    val maintenanceProblem = missingAssignees || errors["maintenance.defaultAssigneeId"] != null || maintenancePauseMissing
     SectionCard(
         "Maintenance",
         "Something to fix or do around the house. The person asked accepts it, then marks it done.",
-        badge = { StateBadge(maintenance.enabled, maintenanceProblem) },
+        badge = { StateBadge(maintenance.enabled, maintenanceProblem, pauses.maintenance.appliesToday()) },
         foldable = true,
         openWhen = maintenanceProblem,
     ) {
@@ -165,6 +184,7 @@ private fun RequestTypesForm(
                 onNote = { maintenance = maintenance.copy(note = it) },
                 onRoles = { maintenance = maintenance.copy(askRoles = it) },
             )
+            PauseFields("New requests", pauses.maintenance) { pauses = pauses.with("maintenance", it) }
             DropdownField(
                 "Who can be asked",
                 listOf("anyone" to "Anyone in the household", "chosen" to "Only the people I pick"),
@@ -200,6 +220,8 @@ private fun RequestTypesForm(
         chosen = purchaseChosen,
         onChange = { purchase = it },
         onChosenChange = { purchaseChosen = it },
+        pause = pauses.purchase,
+        onPauseChange = { pauses = pauses.with("purchase", it) },
     )
 
     DecisionSection(
@@ -210,6 +232,8 @@ private fun RequestTypesForm(
         chosen = permissionChosen,
         onChange = { permission = it },
         onChosenChange = { permissionChosen = it },
+        pause = pauses.permission,
+        onPauseChange = { pauses = pauses.with("permission", it) },
     )
 
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -225,10 +249,12 @@ private fun RequestTypesForm(
                         maintenance = maintenance.copy(assigneeIds = assigneeIds, defaultAssigneeId = defaultAssigneeId),
                         purchase = purchase.copy(handlerIds = if (purchaseChosen) purchase.handlerIds else emptyList()),
                         permission = permission.copy(handlerIds = if (permissionChosen) permission.handlerIds else emptyList()),
+                        // One left without a message is in a hidden section (Save waits for a shown one): open.
+                        pauses = PAUSE_TARGETS.fold(pauses) { p, t -> if (p.of(t).missingMessage()) p.with(t, null) else p },
                     ),
                 )
             },
-            enabled = !busy && !missingHandlers && !missingAssignees && !noMediaKinds && !missingDeciders,
+            enabled = !busy && !missingHandlers && !missingAssignees && !noMediaKinds && !missingDeciders && !pauseMissing,
         ) { Text("Save") }
     }
 }
@@ -247,14 +273,17 @@ private fun DecisionSection(
     chosen: Boolean,
     onChange: (DecisionModuleSettings) -> Unit,
     onChosenChange: (Boolean) -> Unit,
+    pause: RequestPause?,
+    onPauseChange: (RequestPause?) -> Unit,
 ) {
     val missing = value.enabled && chosen && value.handlerIds.isEmpty()
+    val problem = missing || (value.enabled && pause.missingMessage())
     SectionCard(
         title,
         description,
-        badge = { StateBadge(value.enabled, missing) },
+        badge = { StateBadge(value.enabled, problem, pause.appliesToday()) },
         foldable = true,
-        openWhen = missing,
+        openWhen = problem,
     ) {
         CheckRow("On", value.enabled) { onChange(value.copy(enabled = it)) }
         if (value.enabled) {
@@ -267,6 +296,7 @@ private fun DecisionSection(
                 onNote = { onChange(value.copy(note = it)) },
                 onRoles = { onChange(value.copy(askRoles = it)) },
             )
+            PauseFields("New requests", pause, onPauseChange)
             CheckRow("The asker's supervisors decide, when they have any", value.bySupervisors) {
                 onChange(value.copy(bySupervisors = it))
             }
@@ -330,11 +360,15 @@ private fun CommonFields(
     Hint("They also need Requests “Add” in Household → Permissions.")
 }
 
-/** Beside a section's title, so a folded section still shows whether it's on, or that it needs fixing before Save. */
+/**
+ * Beside a section's title, so a folded section still shows whether it's on,
+ * paused, or needs fixing before Save.
+ */
 @Composable
-private fun StateBadge(enabled: Boolean, problem: Boolean) {
+private fun StateBadge(enabled: Boolean, problem: Boolean, paused: Boolean = false) {
     val (text, color) = when {
         problem -> "Needs fixing" to MaterialTheme.colorScheme.error
+        enabled && paused -> "Paused" to MaterialTheme.colorScheme.tertiary
         enabled -> "On" to MaterialTheme.colorScheme.primary
         else -> "Off" to MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -345,6 +379,59 @@ private fun StateBadge(enabled: Boolean, problem: Boolean) {
         modifier = Modifier
             .background(color.copy(alpha = 0.15f), CircleShape)
             .padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+}
+
+/** A pause that's set but has no message yet: Save waits for one. */
+private fun RequestPause?.missingMessage(): Boolean = this != null && message.isBlank()
+
+/** Whether a pause applies today in the household's zone: no last day, or it hasn't passed. */
+private fun RequestPause?.appliesToday(): Boolean {
+    if (this == null) return false
+    val last = until?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: return true
+    return !LocalDate.now(HouseholdZone.id).isAfter(last)
+}
+
+/**
+ * One kind's new requests, as on the website: open, open with a message on
+ * the form, or closed with one, and an optional last day.
+ */
+@Composable
+private fun PauseFields(label: String, value: RequestPause?, onChange: (RequestPause?) -> Unit) {
+    DropdownField(
+        label,
+        listOf(
+            "open" to "Open",
+            "warn" to "Open, with a message on the form",
+            "closed" to "Closed, with a message",
+        ),
+        value?.mode ?: "open",
+        { mode ->
+            onChange(if (mode == "open") null else RequestPause(mode, value?.message.orEmpty(), value?.until))
+        },
+    )
+    if (value == null) return
+    Hint(
+        if (value.mode == "warn") "People see your message and can still send. Their request waits like any other."
+        else "People see your message instead of the form, and nothing is sent. Problem reports and requests already made are not affected.",
+    )
+    OutlinedTextField(
+        value = value.message,
+        onValueChange = { onChange(value.copy(message = it.take(PAUSE_MESSAGE_MAX))) },
+        label = { Text("Message people see") },
+        placeholder = { Text("e.g. Storage is full, so new ones will have to wait.") },
+        isError = value.missingMessage(),
+        supportingText = if (value.missingMessage()) ({ Text("Say why, so people know.") }) else null,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    val last = value.until?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+    DateField("Last day (optional)", last) { onChange(value.copy(until = it?.toString())) }
+    Hint(
+        if (last != null && LocalDate.now(HouseholdZone.id).isAfter(last)) {
+            "It ended after ${last.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}, so it no longer applies. Set it to Open to clear it."
+        } else {
+            "It lifts by itself after this day. Leave it empty to keep it until you change it."
+        },
     )
 }
 

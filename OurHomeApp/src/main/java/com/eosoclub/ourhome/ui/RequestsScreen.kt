@@ -2,6 +2,7 @@ package com.eosoclub.ourhome.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -80,6 +81,7 @@ import com.eosoclub.ourhome.data.NamedRef
 import com.eosoclub.ourhome.data.Permission
 import com.eosoclub.ourhome.data.RequestModule
 import com.eosoclub.ourhome.data.RequestNote
+import com.eosoclub.ourhome.data.RequestPauseView
 import com.eosoclub.ourhome.data.SessionUser
 import com.eosoclub.ourhome.data.UserRef
 import com.eosoclub.ourhome.data.can
@@ -87,6 +89,7 @@ import com.eosoclub.ourhome.data.decides
 import com.eosoclub.ourhome.data.defaultRequestModules
 import com.eosoclub.ourhome.data.isOpen
 import com.eosoclub.ourhome.data.mediaStatus
+import com.eosoclub.ourhome.data.pauseTarget
 import com.eosoclub.ourhome.data.productLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -1502,6 +1505,38 @@ private fun ReassignDialog(
 }
 
 /**
+ * The head's pause on a kind of request, on the form (web PauseNotice): "warn"
+ * is a heads-up above the form, "closed" stands in for it.
+ */
+@Composable
+private fun PauseNotice(pause: RequestPauseView, what: String) {
+    val closed = pause.mode == "closed"
+    val color = if (closed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(color.copy(alpha = 0.1f), MaterialTheme.shapes.small)
+            .border(1.dp, color.copy(alpha = 0.4f), MaterialTheme.shapes.small)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            if (closed) "Not taking $what right now" else "Before you ask",
+            style = MaterialTheme.typography.titleSmall,
+        )
+        Text(pause.message, style = MaterialTheme.typography.bodyMedium)
+        val last = pause.until?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        if (closed && last != null) {
+            Text(
+                "Until the end of ${last.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
  * Step-by-step form, matching the web: request type, then either media
  * (something new or a problem → type → name, season, year, and for a problem
  * the episode and what's wrong) or maintenance (what → details → who) or
@@ -1597,11 +1632,28 @@ private fun RequestEditor(
         seasonValue != null && seasonValid -> "Year season $seasonValue came out"
         else -> "Year of first season"
     }
+    // The head's pause on what's picked (Settings → Request types), as on the
+    // website: a message to read, and with "closed" no form and no Save. An
+    // edited request's own kind isn't affected; moving it to another kind of
+    // media is.
+    val initialTarget = initial?.let { pauseTarget(it.category, it.mediaType, it.issue) }
+    val target = pauseTarget(category, mediaType, issue)
+    // The server sends the pauses that applied when the screen loaded; one
+    // whose last day has passed since (the app left open overnight) is dropped.
+    val today = LocalDate.now(zone)
+    fun RequestModule.livePauses() = pauses.filter { p ->
+        val last = p.until?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        last == null || !today.isAfter(last)
+    }
+    val pause = target?.takeIf { it != initialTarget }?.let { t -> categoryModule?.livePauses()?.firstOrNull { it.target == t } }
+    val closed = pause?.mode == "closed"
+    /** "(closed for now)" on a kind that's closed. Media never is as a whole: problem reports stay open. */
+    fun closedSuffix(closedNow: Boolean) = if (closedNow) " (closed for now)" else ""
 
     EditorDialog(
         title = if (initial == null) "New request" else "Edit request",
         saving = saving,
-        saveEnabled = mediaReady || maintenanceReady || purchaseReady || permissionReady,
+        saveEnabled = !closed && (mediaReady || maintenanceReady || purchaseReady || permissionReady),
         onDismiss = onDismiss,
         onSave = {
             onSave(
@@ -1652,7 +1704,9 @@ private fun RequestEditor(
         if (initial == null) {
             DropdownField(
                 "What would you like to request?",
-                askable.map { it.id to it.label },
+                askable.map { m ->
+                    m.id to m.label + closedSuffix(m.id != "media" && m.livePauses().any { it.mode == "closed" })
+                },
                 category,
                 {
                     category = it
@@ -1677,9 +1731,31 @@ private fun RequestEditor(
             } else {
                 FieldLabel(purposes.first { it.first == if (issue) "issue" else "add" }.second)
             }
-            DropdownField("Type of media", mediaTypes, mediaType, { mediaType = it; errors.clear("mediaType") }, error = errors["mediaType"])
+            DropdownField(
+                "Type of media",
+                mediaTypes.map { (t, name) ->
+                    t to name + closedSuffix(
+                        !issue && t != initial?.mediaType &&
+                            mediaModule?.livePauses()?.any { it.target == t && it.mode == "closed" } == true,
+                    )
+                },
+                mediaType,
+                { mediaType = it; errors.clear("mediaType") },
+                error = errors["mediaType"],
+            )
         }
-        if (category == "media" && mediaType.isNotEmpty()) {
+        if (pause != null && target != null) {
+            PauseNotice(
+                pause,
+                when (target) {
+                    "movie" -> "new movies"
+                    "tv" -> "new TV shows"
+                    else -> "new ${(categoryModule?.label ?: target).lowercase()} requests"
+                },
+            )
+        }
+        // Closed: the notice stands in for the rest of the form.
+        if (category == "media" && mediaType.isNotEmpty() && !closed) {
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it; errors.clear("title") },
@@ -1755,7 +1831,7 @@ private fun RequestEditor(
             }
         }
 
-        if (category == "maintenance") {
+        if (category == "maintenance" && !closed) {
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it; errors.clear("title") },
@@ -1803,7 +1879,7 @@ private fun RequestEditor(
             }
         }
 
-        if (category == "purchase") {
+        if (category == "purchase" && !closed) {
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it; errors.clear("title") },
@@ -1865,7 +1941,7 @@ private fun RequestEditor(
             )
         }
 
-        if (category == "permission") {
+        if (category == "permission" && !closed) {
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it; errors.clear("title") },
